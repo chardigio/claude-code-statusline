@@ -296,7 +296,79 @@ assert_not_contains "No rate limits omits lightning bolt" "$NONE" "⚡"
 EMPTY=$(make_limits_input '' | /bin/bash "$STATUSLINE" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g')
 assert_not_contains "Empty rate_limits omits lightning bolt" "$EMPTY" "⚡"
 
+# --- Test 10: Git segment ---
+echo ""
+echo "--- Test: Git states ---"
+REPOS=$(mktemp -d)
+g() { git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+new_repo() {
+    git init -q -b main "$1" && printf 'a\nb\n' >"$1/f" && printf '\0\1' >"$1/bin"
+    g -C "$1" add . && g -C "$1" commit -qm one
+}
+# Color codes stay visible as ESC[..m without the escape byte: the branch color has a meaning.
+render_in() {
+    echo '{"model":{"display_name":"Opus 5"},"workspace":{"current_dir":"'"$1"'"},"cost":{"total_cost_usd":0},"context_window":{"used_percentage":1}}' \
+        | /bin/bash "$STATUSLINE" 2>&1 | tr -d '\033'
+}
+CLEAN_BRANCH='[2;32mmain[0m' DIRTY_BRANCH='[2;33mmain[0m'
+lines_changed() { printf '[2;32m+%s[0m/[2;31m-%s[0m' "$1" "$2"; }
+
+new_repo "$REPOS/r"
+OUT=$(render_in "$REPOS/r")
+assert_contains "clean repo: green branch" "$OUT" "$CLEAN_BRANCH"
+assert_contains "clean repo: no changed lines" "$OUT" "$(lines_changed 0 0)"
+
+touch "$REPOS/r/new"
+OUT=$(render_in "$REPOS/r")
+assert_contains "untracked file: yellow branch" "$OUT" "$DIRTY_BRANCH"
+assert_contains "untracked file: no changed lines" "$OUT" "$(lines_changed 0 0)"
+
+printf 'a\nb\nstaged\n' >"$REPOS/r/f"; g -C "$REPOS/r" add f
+printf 'b\nstaged\n' >"$REPOS/r/f"
+OUT=$(render_in "$REPOS/r")
+assert_contains "staged and unstaged lines are added up" "$OUT" "$(lines_changed 1 1)"
+printf '\0\2\3' >"$REPOS/r/bin"
+OUT=$(render_in "$REPOS/r")
+assert_contains "a binary change does not count as lines" "$OUT" "$(lines_changed 1 1)"
+
+new_repo "$REPOS/up"
+git clone -q "$REPOS/up" "$REPOS/down"
+g -C "$REPOS/up" commit -q --allow-empty -m two
+for m in x y; do g -C "$REPOS/down" commit -q --allow-empty -m $m; done
+git -C "$REPOS/down" fetch -q
+assert_contains "ahead and behind the upstream" "$(render_in "$REPOS/down")" "main↑2↓1"
+
+git -C "$REPOS/up" checkout -q --detach
+OUT=$(render_in "$REPOS/up")
+assert_contains "detached HEAD shows the short hash" "$OUT" "[2;32m$(git -C "$REPOS/up" rev-parse --short HEAD)[0m"
+
+git init -q -b main "$REPOS/unborn"
+OUT=$(render_in "$REPOS/unborn")
+assert_contains "repo with no commit shows its branch" "$OUT" "$CLEAN_BRANCH"
+assert_line_count "repo with no commit prints no error" "$OUT" 2
+
+mkdir "$REPOS/plain"
+OUT=$(render_in "$REPOS/plain")
+assert_not_contains "no repo: no branch" "$OUT" "🌿"
+assert_not_contains "no repo: no lines" "$OUT" "✏️"
+rm -rf "$REPOS"
+
 # --- Summary ---
 echo ""
+# STA-3490: each open session renders this again and again during a turn, so the process
+# count is the cost. The first version started about 100 processes and used 0.5 s of CPU.
+SHIMS=$(mktemp -d)
+for tool in jq git; do
+    printf '#!/bin/bash\necho %s >>"%s/calls"\nexec "%s" "$@"\n' "$tool" "$SHIMS" "$(command -v "$tool")" >"$SHIMS/$tool"
+    chmod +x "$SHIMS/$tool"
+done
+echo "{\"model\":{\"display_name\":\"Opus 5\"},\"workspace\":{\"current_dir\":\"$SCRIPT_DIR\"},\"cost\":{\"total_cost_usd\":1},\"context_window\":{\"used_percentage\":10},\"rate_limits\":{\"five_hour\":{\"used_percentage\":10,\"resets_at\":9999999999}}}" \
+    | PATH="$SHIMS:$PATH" bash "$STATUSLINE" >/dev/null
+JQ_CALLS=$(grep -c jq "$SHIMS/calls")
+GIT_CALLS=$(grep -c git "$SHIMS/calls")
+[ "$JQ_CALLS" -eq 1 ] && [ "$GIT_CALLS" -le 3 ] && BUDGET="in budget" || BUDGET="jq=$JQ_CALLS git=$GIT_CALLS"
+assert_contains "one jq and at most three git calls for each render" "$BUDGET" "in budget"
+rm -rf "$SHIMS"
+
 echo "=== Results: $PASS passed, $FAIL failed ==="
 exit $FAIL

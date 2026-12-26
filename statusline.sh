@@ -1,465 +1,190 @@
 #!/bin/bash
 
-# Read JSON input once at the top
-INPUT=$(cat)
+# Claude Code runs this again and again during a turn, in each open session, so the cost of
+# one render matters more than how it reads (STA-3490). The first version started about 100
+# processes for each render (one `jq` for each field) and used 0.5 s of CPU. This one starts
+# one `jq` and one `git status`, plus two `git diff` only when tracked files changed.
+#
+# So: no `$(...)` around a helper. Each one is a fork. A helper puts its result in REPLY.
+# It must run on the bash 3.2 of macOS.
 
 # ============================================
-# Helper functions for all available data
+# Input: one jq call for every field
 # ============================================
 
-get_model_name() {
-    local name=$(echo "$INPUT" | jq -r '.model.display_name')
-    # Extract first letter + version number (e.g., "Opus 4.5" -> "O4.5")
-    local first_letter=$(echo "$name" | sed 's/[^a-zA-Z]//g' | cut -c1 | tr '[:lower:]' '[:upper:]')
-    local version=$(echo "$name" | grep -oE '[0-9]+(\.[0-9]+)?' | head -1)
-    if [ -n "$first_letter" ] && [ -n "$version" ]; then
-        echo "${first_letter}${version}"
-    else
-        echo "${name}"
+# The unit separator cannot be in a path, and unlike a tab it keeps empty fields apart.
+SEP=$'\x1f'
+
+IFS="$SEP" read -r MODEL_NAME EFFORT THINKING FAST_MODE CWD SESSION_COST CTX_PCT CTX_TOKENS \
+    HAS_5H PCT_5H RESETS_5H HAS_7D PCT_7D RESETS_7D NOW < <(jq -r '
+    def window($w): .rate_limits[$w]? as $r
+        | if ($r | type) == "object"
+          then "1", ($r.used_percentage // 0), ($r.resets_at // "" | if type == "number" then round else . end)
+          else "", 0, "" end;
+    [
+        .model.display_name,
+        (.effort.level? // ""),
+        (.thinking.enabled? // false),
+        (.fast_mode // false),
+        .workspace.current_dir,
+        .cost.total_cost_usd,
+        (.context_window.used_percentage? // 0),
+        (.context_window.current_usage? // {}
+            | (.input_tokens // 0) + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)),
+        window("five_hour"),
+        window("seven_day"),
+        (now | floor)
+    ] | map(if . == null then "null" else tostring end) | join("\u001f")')
+
+# ============================================
+# Helpers (each one sets REPLY)
+# ============================================
+
+# "Opus 4.5" -> "O4.5"
+short_model() {
+    local letters="${1//[^a-zA-Z]/}"
+    REPLY="$1"
+    if [ -n "$letters" ] && [[ "$1" =~ [0-9]+(\.[0-9]+)? ]]; then
+        local version="${BASH_REMATCH[0]}"
+        case "${letters:0:1}" in
+            c) REPLY="C$version" ;; f) REPLY="F$version" ;; h) REPLY="H$version" ;;
+            o) REPLY="O$version" ;; s) REPLY="S$version" ;; *) REPLY="${letters:0:1}$version" ;;
+        esac
     fi
 }
 
-# Reasoning effort abbreviation, glued to the model name (e.g. "O5·xh").
-# Claude Code omits the `effort` key entirely for models with no effort control,
-# and an unrecognized level is treated the same way — better to show nothing than
-# to invent a label for a level this script has never heard of.
-get_effort_abbrev() {
-    case "$(echo "$INPUT" | jq -r '.effort.level // empty' 2>/dev/null)" in
-        low)    echo "lo" ;;
-        medium) echo "md" ;;
-        high)   echo "hi" ;;
-        xhigh)  echo "xh" ;;
-        max)    echo "max" ;;
-        *)      echo "" ;;
-    esac
-}
-
-# Effort colors escalate rather than being arbitrary, so a glance at the model
-# segment says how expensive this session's reasoning is.
-get_effort_color() {
-    case "$(echo "$INPUT" | jq -r '.effort.level // empty' 2>/dev/null)" in
-        high)      echo "2;33" ;;  # yellow
-        xhigh|max) echo "2;31" ;;  # red
-        *)         echo "2;32" ;;  # green (low/medium)
-    esac
-}
-
-# Extended thinking and fast mode are live session toggles, so they can only come
-# from the JSON payload — ~/.claude/settings.json holds the *configured* value and
-# goes stale the moment either is toggled mid-session.
-thinking_enabled() {
-    [ "$(echo "$INPUT" | jq -r '.thinking.enabled // false' 2>/dev/null)" = "true" ]
-}
-
-fast_mode_enabled() {
-    [ "$(echo "$INPUT" | jq -r '.fast_mode // false' 2>/dev/null)" = "true" ]
-}
-
-get_current_dir() {
-    echo "$INPUT" | jq -r '.workspace.current_dir'
-}
-
-get_project_dir() {
-    echo "$INPUT" | jq -r '.workspace.project_dir'
-}
-
-get_version() {
-    echo "$INPUT" | jq -r '.version'
-}
-
-get_session_cost() {
-    echo "$INPUT" | jq -r '.cost.total_cost_usd'
-}
-
-get_session_id() {
-    echo "$INPUT" | jq -r '.session_id'
-}
-
-# Usage limit tracking - reads directly from Claude Code's statusline JSON input
-# Claude Code provides rate_limits.five_hour and rate_limits.seven_day in the JSON
-# No external API calls needed
-
-has_rate_limit() {
-    [ "$(echo "$INPUT" | jq -r --arg w "$1" '.rate_limits[$w] // empty | type' 2>/dev/null)" = "object" ]
-}
-
-get_five_hour_utilization() {
-    echo "$INPUT" | jq -r '.rate_limits.five_hour.used_percentage // 0' 2>/dev/null || echo "0"
-}
-
-get_seven_day_utilization() {
-    echo "$INPUT" | jq -r '.rate_limits.seven_day.used_percentage // 0' 2>/dev/null || echo "0"
-}
-
-# Generate ASCII progress bar
-# Usage: progress_bar <percentage> <width>
-# Example: progress_bar 45 10 -> "████░░░░░░"
+# progress_bar <current_pct> <projected_pct> <width>: █ = now, ▒ = projected, ░ = empty
 progress_bar() {
-    local pct=$1
-    local width=${2:-10}
-    local filled=$((pct * width / 100))
-    local empty=$((width - filled))
-
-    # Clamp values
-    [ "$filled" -lt 0 ] && filled=0
-    [ "$filled" -gt "$width" ] && filled=$width
-    [ "$empty" -lt 0 ] && empty=0
-
-    local bar=""
-    for ((i=0; i<filled; i++)); do bar+="█"; done
-    for ((i=0; i<empty; i++)); do bar+="░"; done
-    echo "$bar"
-}
-
-# Generate ASCII progress bar with projection
-# Usage: progress_bar_projected <current_pct> <projected_pct> <width>
-# Example: progress_bar_projected 30 60 10 -> "███▒▒▒░░░░"
-# Shows: █ = current, ▒ = projected additional, ░ = empty
-progress_bar_projected() {
-    local current=$1
-    local projected=$2
-    local width=${3:-10}
-
-    # Clamp percentages
+    local current=$1 projected=$2 width=$3 i
     [ "$current" -lt 0 ] 2>/dev/null && current=0
     [ "$current" -gt 100 ] 2>/dev/null && current=100
     [ "$projected" -lt "$current" ] 2>/dev/null && projected=$current
     [ "$projected" -gt 100 ] 2>/dev/null && projected=100
-
-    local filled=$((current * width / 100))
-    local projected_filled=$((projected * width / 100))
-    local dithered=$((projected_filled - filled))
-    local empty=$((width - projected_filled))
-
-    # Clamp block counts
-    [ "$filled" -lt 0 ] && filled=0
-    [ "$dithered" -lt 0 ] && dithered=0
-    [ "$empty" -lt 0 ] && empty=0
-
-    local bar=""
-    for ((i=0; i<filled; i++)); do bar+="█"; done
-    for ((i=0; i<dithered; i++)); do bar+="▒"; done
-    for ((i=0; i<empty; i++)); do bar+="░"; done
-    echo "$bar"
+    local filled=$((current * width / 100)) reached=$((projected * width / 100))
+    REPLY=""
+    for ((i = 0; i < width; i++)); do
+        if [ "$i" -lt "$filled" ]; then REPLY+="█"; elif [ "$i" -lt "$reached" ]; then REPLY+="▒"; else REPLY+="░"; fi
+    done
 }
 
-# Format seconds into human readable time (e.g., "2h 30m" or "3d 5h")
+# Seconds -> "3d5h", "2h30m" or "12m"
 format_time_remaining() {
-    local seconds=$1
-    if [ "$seconds" -lt 0 ] 2>/dev/null; then
-        echo "0m"
-        return
-    fi
-
-    local days=$((seconds / 86400))
-    local hours=$(((seconds % 86400) / 3600))
-    local mins=$(((seconds % 3600) / 60))
-
-    if [ "$days" -gt 0 ]; then
-        echo "${days}d${hours}h"
-    elif [ "$hours" -gt 0 ]; then
-        echo "${hours}h${mins}m"
-    else
-        echo "${mins}m"
-    fi
+    local days=$(($1 / 86400)) hours=$((($1 % 86400) / 3600)) mins=$((($1 % 3600) / 60))
+    if [ "$1" -lt 0 ]; then REPLY="0m"
+    elif [ "$days" -gt 0 ]; then REPLY="${days}d${hours}h"
+    elif [ "$hours" -gt 0 ]; then REPLY="${hours}h${mins}m"
+    else REPLY="${mins}m"; fi
 }
 
-get_five_hour_seconds_remaining() {
-    local resets_at=$(echo "$INPUT" | jq -r '.rate_limits.five_hour.resets_at // empty' 2>/dev/null)
-    if [ -z "$resets_at" ] || [ "$resets_at" = "null" ]; then
-        echo ""
-        return
-    fi
-    # Guard against floats or non-integer values
-    local resets_at_int=$(printf '%.0f' "$resets_at" 2>/dev/null)
-    if [ -z "$resets_at_int" ]; then echo ""; return; fi
-    local now=$(date +%s)
-    echo $((resets_at_int - now))
-}
-
-get_five_hour_time_remaining() {
-    local secs=$(get_five_hour_seconds_remaining)
-    if [ -n "$secs" ]; then
-        format_time_remaining "$secs"
-    else
-        echo ""
-    fi
-}
-
-get_seven_day_seconds_remaining() {
-    local resets_at=$(echo "$INPUT" | jq -r '.rate_limits.seven_day.resets_at // empty' 2>/dev/null)
-    if [ -z "$resets_at" ] || [ "$resets_at" = "null" ]; then
-        echo ""
-        return
-    fi
-    # Guard against floats or non-integer values
-    local resets_at_int=$(printf '%.0f' "$resets_at" 2>/dev/null)
-    if [ -z "$resets_at_int" ]; then echo ""; return; fi
-    local now=$(date +%s)
-    echo $((resets_at_int - now))
-}
-
-get_seven_day_time_remaining() {
-    local secs=$(get_seven_day_seconds_remaining)
-    if [ -n "$secs" ]; then
-        format_time_remaining "$secs"
-    else
-        echo ""
-    fi
-}
-
-# Calculate projected utilization at end of window
-# Args: $1 = current utilization (0-100), $2 = seconds remaining, $3 = total window seconds
-# Returns: projected percentage (capped at 100)
-get_projected_utilization() {
-    local util=$1
-    local secs_remaining=$2
-    local total_window=$3
-
-    # Can't calculate without valid time data - return current
-    if [ -z "$secs_remaining" ] || [ "$secs_remaining" -le 0 ] 2>/dev/null; then
-        echo "$util"
-        return
-    fi
-
-    local elapsed=$((total_window - secs_remaining))
-    if [ "$elapsed" -le 0 ] 2>/dev/null; then
-        echo "$util"  # just started
-        return
-    fi
-
-    # projected = util * total_window / elapsed
-    local projected=$((util * total_window / elapsed))
-    [ "$projected" -gt 100 ] && projected=100
-    echo "$projected"
-}
-
-# Calculate pace color based on utilization and time remaining
-# Returns: "red" if at limit, "yellow" if on pace to hit limit, "green" if sustainable
-# Args: $1 = utilization (0-100), $2 = projected utilization (0-100)
-get_pace_color() {
-    local util=$1
-    local projected=$2
-
-    # Already at or over limit
-    if [ "$util" -ge 100 ] 2>/dev/null; then
-        echo "2;31"  # red
-        return
-    fi
-
-    # On pace to hit limit
-    if [ "$projected" -ge 100 ] 2>/dev/null; then
-        echo "2;33"  # yellow
-    else
-        echo "2;32"  # green (sustainable pace)
-    fi
-}
-
-get_duration() {
-    echo "$INPUT" | jq -r '.cost.total_duration_ms'
-}
-
-get_lines_added() {
-    echo "$INPUT" | jq -r '.cost.total_lines_added'
-}
-
-get_lines_removed() {
-    echo "$INPUT" | jq -r '.cost.total_lines_removed'
-}
-
-get_input_tokens() {
-    echo "$INPUT" | jq -r '.context_window.total_input_tokens'
-}
-
-get_output_tokens() {
-    echo "$INPUT" | jq -r '.context_window.total_output_tokens'
-}
-
-get_context_window_size() {
-    echo "$INPUT" | jq -r '.context_window.context_window_size'
-}
-
-get_current_context_tokens() {
-    # Current context = input tokens + cache tokens in current message
-    local usage=$(echo "$INPUT" | jq '.context_window.current_usage')
-    if [ "$usage" != "null" ]; then
-        local input=$(echo "$usage" | jq -r '.input_tokens // 0')
-        local cache_create=$(echo "$usage" | jq -r '.cache_creation_input_tokens // 0')
-        local cache_read=$(echo "$usage" | jq -r '.cache_read_input_tokens // 0')
-        echo $((input + cache_create + cache_read))
-    else
-        echo "0"
-    fi
-}
-
-# Git helpers
-get_git_branch() {
-    local cwd=$(get_current_dir)
-    if git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
-        git -C "$cwd" symbolic-ref --short HEAD 2>/dev/null || git -C "$cwd" rev-parse --short HEAD 2>/dev/null
-    fi
-}
-
-get_git_status() {
-    local cwd=$(get_current_dir)
-    if git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
-        if [[ -n $(git -C "$cwd" -c core.useBuiltinFSMonitor=false status --porcelain 2>/dev/null) ]]; then
-            echo "dirty"
-        else
-            echo "clean"
+# usage_part <used_pct> <resets_at> <window seconds>: the bar, its pace color, and the time left.
+# Red at the limit, yellow when the pace reaches the limit before the reset, green if not.
+usage_part() {
+    local used="${1%.*}" resets_at="$2" window=$3 left="" projected color="2;32"
+    projected=$used
+    if [[ "$resets_at" =~ ^[0-9]+$ ]]; then
+        local seconds=$((resets_at - NOW))
+        format_time_remaining "$seconds"
+        left=$REPLY
+        local elapsed=$((window - seconds))
+        if [ "$seconds" -gt 0 ] && [ "$elapsed" -gt 0 ]; then
+            projected=$((used * window / elapsed))
+            [ "$projected" -gt 100 ] && projected=100
         fi
     fi
+    if [ "$used" -ge 100 ]; then color="2;31"; elif [ "$projected" -ge 100 ]; then color="2;33"; fi
+    progress_bar "$used" "$projected" 8
+    printf -v REPLY '\033[%sm%s\033[0m%s' "$color" "$REPLY" "$left"
+}
+
+# Sets GIT_SEGMENT and LINES_SEGMENT, both empty outside a repo.
+read_git() {
+    GIT_SEGMENT="" LINES_SEGMENT=""
+    local line branch="" oid="" ahead=0 behind=0 dirty="" tracked=""
+    # --no-optional-locks: without it, this `git status` can hold index.lock while the
+    # session itself runs a git command.
+    while IFS= read -r line; do
+        case "$line" in
+            "# branch.oid "*) oid="${line#\# branch.oid }" ;;
+            "# branch.head "*) branch="${line#\# branch.head }" ;;
+            "# branch.ab "*) line="${line#\# branch.ab +}"; ahead="${line%% *}"; behind="${line##*-}" ;;
+            "#"*) ;;
+            "? "*) dirty=1 ;;
+            *) dirty=1 tracked=1 ;;
+        esac
+    done < <(git --no-optional-locks -C "$CWD" -c core.useBuiltinFSMonitor=false status --porcelain=v2 --branch 2>/dev/null)
+    [ -n "$branch" ] || return
+    [ "$branch" = "(detached)" ] && branch=$(git -C "$CWD" rev-parse --short "$oid" 2>/dev/null)
+
+    local color="2;32" remote="" added=0 removed=0 a r _
+    [ -n "$dirty" ] && color="2;33"
+    [ "$ahead" -gt 0 ] && remote+="↑$ahead"
+    [ "$behind" -gt 0 ] && remote+="↓$behind"
+    printf -v GIT_SEGMENT ' 🌿 \033[%sm%s%s\033[0m' "$color" "$branch" "$remote"
+
+    # A binary file has "-" for its counts.
+    if [ -n "$tracked" ]; then
+        while read -r a r _; do
+            [ "$a" = "-" ] || { added=$((added + a)); removed=$((removed + r)); }
+        done < <(git --no-optional-locks -C "$CWD" diff --numstat 2>/dev/null; git --no-optional-locks -C "$CWD" diff --cached --numstat 2>/dev/null)
+    fi
+    printf -v LINES_SEGMENT ' ✏️ \033[2;32m+%d\033[0m/\033[2;31m-%d\033[0m' "$added" "$removed"
 }
 
 # ============================================
 # Build the status line
 # ============================================
 
-build_status_line() {
-    local model=$(get_model_name)
-    local cwd=$(get_current_dir)
-    local display_dir="${cwd/#$HOME/~}"
+# Effort suffix, glued to the model name (e.g. "O5·xh"). The colors escalate, so a glance at
+# the model says how expensive the session is. Claude Code omits the `effort` key for models
+# with no effort control; show nothing for that and for a level this script does not know.
+case "$EFFORT" in
+    low) EFFORT="lo" EFFORT_COLOR="2;32" ;;
+    medium) EFFORT="md" EFFORT_COLOR="2;32" ;;
+    high) EFFORT="hi" EFFORT_COLOR="2;33" ;;
+    xhigh) EFFORT="xh" EFFORT_COLOR="2;31" ;;
+    max) EFFORT="max" EFFORT_COLOR="2;31" ;;
+    *) EFFORT="" ;;
+esac
+short_model "$MODEL_NAME"
+printf -v MODEL_SEGMENT '🧠 \033[2;36m%s\033[0m' "$REPLY"
+[ -n "$EFFORT" ] && printf -v MODEL_SEGMENT '%s\033[%sm·%s\033[0m' "$MODEL_SEGMENT" "$EFFORT_COLOR" "$EFFORT"
+# Thinking and fast mode are live toggles, so only the payload is right: the settings file
+# goes stale when a session changes one.
+[ "$THINKING" = "true" ] && MODEL_SEGMENT+=" 💭"
+[ "$FAST_MODE" = "true" ] && MODEL_SEGMENT+=" 🚀"
 
-    # Detect worktree and shorten prefix
-    local dir_emoji="📁"
-    if [[ "$display_dir" == "~/.worktrees/"* ]]; then
-        dir_emoji="🌲"
-        display_dir="${display_dir/#~\/.worktrees\//}"
-    fi
+DIR_EMOJI="📁"
+DISPLAY_DIR="$CWD"
+[[ "$CWD" == "$HOME"* ]] && DISPLAY_DIR="~${CWD:${#HOME}}"
+if [[ "$DISPLAY_DIR" == "~/.worktrees/"* ]]; then
+    DIR_EMOJI="🌲"
+    DISPLAY_DIR="${DISPLAY_DIR:13}"
+fi
+[ ${#DISPLAY_DIR} -gt 30 ] && DISPLAY_DIR="...${DISPLAY_DIR: -27}"
+printf -v DIR_SEGMENT ' %s \033[2;34m%s\033[0m' "$DIR_EMOJI" "$DISPLAY_DIR"
 
-    # Shorten directory if too long
-    if [ ${#display_dir} -gt 30 ]; then
-        display_dir="...${display_dir: -27}"
-    fi
+read_git
 
-    # Get metrics
-    local session_cost=$(get_session_cost)
-    local five_hour_pct=$(get_five_hour_utilization)
-    local seven_day_pct=$(get_seven_day_utilization)
-    local five_hour_remaining=$(get_five_hour_time_remaining)
-    local seven_day_remaining=$(get_seven_day_time_remaining)
-    local ctx_size=$(get_context_window_size)
+# A window gets a bar only when Claude Code sends it. Plans without a 5h session limit
+# (Ultra) omit `five_hour`, and API-key users omit `rate_limits`; an empty bar for a limit
+# that does not exist reads as "0% used".
+USAGE_SEGMENT=""
+if [ -n "$HAS_5H" ]; then usage_part "$PCT_5H" "$RESETS_5H" 18000; USAGE_SEGMENT+=" $REPLY"; fi
+if [ -n "$HAS_7D" ]; then usage_part "$PCT_7D" "$RESETS_7D" 604800; USAGE_SEGMENT+=" $REPLY"; fi
+[ -n "$USAGE_SEGMENT" ] && USAGE_SEGMENT=" ⚡️$USAGE_SEGMENT"
 
-    # Use pre-calculated context percentage from Claude Code
-    local current_ctx=$(get_current_context_tokens)
-    local ctx_pct=$(echo "$INPUT" | jq -r '.context_window.used_percentage // 0' 2>/dev/null)
-    local ctx_pct_int=${ctx_pct%.*}  # Truncate to integer
+COST_SEGMENT=""
+if [ "$SESSION_COST" != "null" ] && [ "$SESSION_COST" != "0" ]; then
+    printf -v COST_SEGMENT ' 💰 \033[2;32m$%.2f\033[0m' "$SESSION_COST"
+fi
 
-    # Directory segment (blue) - folder emoji or tree emoji for worktrees (leading space since it follows model on line 2)
-    local dir_segment=$(printf " %s \033[2;34m%s\033[0m" "$dir_emoji" "$display_dir")
+CTX_PCT="${CTX_PCT%.*}"
+CTX_COLOR="2;32"
+if [ "$CTX_PCT" -gt 85 ] 2>/dev/null; then CTX_COLOR="2;31"; elif [ "$CTX_PCT" -gt 70 ] 2>/dev/null; then CTX_COLOR="2;33"; fi
+progress_bar "$CTX_PCT" "$CTX_PCT" 8
+printf -v CTX_SEGMENT '📈 \033[%sm%s\033[0m%dk' "$CTX_COLOR" "$REPLY" "$((CTX_TOKENS / 1000))"
 
-    # Model segment (cyan) - brain emoji, with effort suffix and live mode flags
-    local model_segment=$(printf "🧠 \033[2;36m%s\033[0m" "$model")
-    local effort_abbrev=$(get_effort_abbrev)
-    if [ -n "$effort_abbrev" ]; then
-        model_segment+=$(printf "\033[%sm·%s\033[0m" "$(get_effort_color)" "$effort_abbrev")
-    fi
-    if thinking_enabled; then
-        model_segment+=" 💭"
-    fi
-    if fast_mode_enabled; then
-        model_segment+=" 🚀"
-    fi
-
-    # Git segment - branch emoji with ahead/behind remote
-    # Branch name is yellow if there are uncommitted changes, green if clean
-    local git_segment=""
-    local git_branch=$(get_git_branch)
-    if [ -n "$git_branch" ]; then
-        local cwd=$(get_current_dir)
-        local ahead=$(git -C "$cwd" rev-list --count @{upstream}..HEAD 2>/dev/null || echo "0")
-        local behind=$(git -C "$cwd" rev-list --count HEAD..@{upstream} 2>/dev/null || echo "0")
-        local remote_status=""
-        if [ "$ahead" -gt 0 ] 2>/dev/null; then
-            remote_status="${remote_status}↑${ahead}"
-        fi
-        if [ "$behind" -gt 0 ] 2>/dev/null; then
-            remote_status="${remote_status}↓${behind}"
-        fi
-        local git_status=$(get_git_status)
-        local branch_color="2;32"  # green (clean)
-        if [ "$git_status" = "dirty" ]; then
-            branch_color="2;33"  # yellow (uncommitted changes)
-        fi
-        git_segment=$(printf " 🌿 \033[%sm%s%s\033[0m" "$branch_color" "$git_branch" "$remote_status")
-    fi
-
-    # Usage limit segment - shows 5h/7d utilization with projected pace
-    local five_hr_int=${five_hour_pct%.*}  # Truncate to integer
-    local seven_day_int=${seven_day_pct%.*}
-
-    # Calculate projected utilization at end of each window
-    # 5h window = 18000 seconds, 7d window = 604800 seconds
-    local five_hr_secs=$(get_five_hour_seconds_remaining)
-    local seven_day_secs=$(get_seven_day_seconds_remaining)
-    local five_hr_projected=$(get_projected_utilization "$five_hr_int" "$five_hr_secs" 18000)
-    local seven_day_projected=$(get_projected_utilization "$seven_day_int" "$seven_day_secs" 604800)
-
-    # Color based on pace: green if sustainable, yellow if on pace to hit limit, red if at limit
-    local five_hr_color=$(get_pace_color "$five_hr_int" "$five_hr_projected")
-    local seven_day_color=$(get_pace_color "$seven_day_int" "$seven_day_projected")
-
-    # Format: ⚡️ ███▒▒░░░2h30m ██▒░░░░░4d5h (solid=current, dithered=projected)
-    # A window gets a bar only when Claude Code sends it. Plans without a 5h
-    # session limit (Ultra) omit `five_hour` entirely, and API-key users omit
-    # `rate_limits` altogether; an empty bar for a limit that does not exist
-    # reads as "0% used" and wastes space.
-    local usage_parts=()
-    if has_rate_limit five_hour; then
-        local five_hr_bar=$(progress_bar_projected "$five_hr_int" "$five_hr_projected" 8)
-        usage_parts+=("$(printf "\033[%sm%s\033[0m%s" "$five_hr_color" "$five_hr_bar" "$five_hour_remaining")")
-    fi
-    if has_rate_limit seven_day; then
-        local seven_day_bar=$(progress_bar_projected "$seven_day_int" "$seven_day_projected" 8)
-        usage_parts+=("$(printf "\033[%sm%s\033[0m%s" "$seven_day_color" "$seven_day_bar" "$seven_day_remaining")")
-    fi
-
-    local usage_segment=""
-    if [ ${#usage_parts[@]} -gt 0 ]; then
-        usage_segment=" ⚡️ ${usage_parts[*]}"
-    fi
-
-    # Cost segment (session cost only now)
-    local cost_segment=""
-    if [ "$session_cost" != "null" ] && [ "$session_cost" != "0" ]; then
-        cost_segment=$(printf " 💰 \033[2;32m\$%.2f\033[0m" "$session_cost")
-    fi
-
-    # Lines changed segment - pencil emoji - shows uncommitted git changes (always shown)
-    local lines_segment=""
-    local cwd=$(get_current_dir)
-    if git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
-        local diff_stats=$(git -C "$cwd" diff --numstat 2>/dev/null | awk '{add+=$1; del+=$2} END {printf "%d %d", add+0, del+0}')
-        local staged_stats=$(git -C "$cwd" diff --cached --numstat 2>/dev/null | awk '{add+=$1; del+=$2} END {printf "%d %d", add+0, del+0}')
-        local added=$(( ${diff_stats%% *} + ${staged_stats%% *} ))
-        local removed=$(( ${diff_stats##* } + ${staged_stats##* } ))
-        lines_segment=$(printf " ✏️ \033[2;32m+%d\033[0m/\033[2;31m-%d\033[0m" "$added" "$removed")
-    fi
-
-    # Context window segment - progress bar with size in thousands
-    # Color based on percentage: green < 70%, yellow 70-85%, red > 85%
-    local ctx_color="2;32"  # green
-    if [ "$ctx_pct_int" -gt 85 ] 2>/dev/null; then
-        ctx_color="2;31"  # red
-    elif [ "$ctx_pct_int" -gt 70 ] 2>/dev/null; then
-        ctx_color="2;33"  # yellow
-    fi
-    local ctx_bar=$(progress_bar "$ctx_pct_int" 8)
-    local ctx_k=$((current_ctx / 1000))
-    local ctx_segment=$(printf "📈 \033[%sm%s\033[0m%dk" "$ctx_color" "$ctx_bar" "$ctx_k")
-
-    # Combine all segments
-    # Line 1: context window, rate limits, session cost
-    # Line 2: model, directory, git branch, uncommitted changes
-    printf "%s%s%s\n%s%s%s%s" \
-        "$ctx_segment" \
-        "$usage_segment" \
-        "$cost_segment" \
-        "$model_segment" \
-        "$dir_segment" \
-        "$git_segment" \
-        "$lines_segment"
-}
-
-# Execute
-build_status_line
+# Line 1: context window, rate limits, session cost
+# Line 2: model, directory, git branch, uncommitted changes
+printf '%s%s%s\n%s%s%s%s' "$CTX_SEGMENT" "$USAGE_SEGMENT" "$COST_SEGMENT" \
+    "$MODEL_SEGMENT" "$DIR_SEGMENT" "$GIT_SEGMENT" "$LINES_SEGMENT"
